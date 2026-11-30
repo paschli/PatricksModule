@@ -7,8 +7,16 @@
 // aktiviert, auch wenn er zuvor nicht lief ("Ziel überwachen"-Schalter in der App).
 // Optionaler Countdown-Timer mit Eingabe in Stunden/Minuten/Sekunden (in eigenem Ordner).
 // Konfigurierbare Zeitschalter (manuell oder Solar) über die App.
+// Schaltziel "WLED": steuert eine WLEDMaster-Instanz (Modul "WLED Modules") mit
+// Preset-Auswahl und Helligkeit; Zeitschalter koennen je Programm ein Preset waehlen.
 
 class AutSw3 extends IPSModule {
+
+    private const MODE_SCRIPT = 1;
+    private const MODE_WLED   = 2;
+    // Wartezeit, bis eine externe Zustandsaenderung der WLED gewertet wird
+    // (Playlists durchlaufen Zwischenzustaende, Power und Preset kommen nacheinander).
+    private const WLED_DEBOUNCE_MS = 3000;
 
     public function Create() {
         parent::Create();
@@ -26,12 +34,21 @@ class AutSw3 extends IPSModule {
         $this->RegisterPropertyBoolean('CountdownEnabled', false);
         $this->RegisterPropertyString('TimerList', '[]');
         $this->RegisterPropertyInteger('LocationID', 0);
+        $this->RegisterPropertyInteger('WledInstanceID', 0);
+        $this->RegisterPropertyInteger('WledPresetOn', -1);    // -1 = Power direkt schalten
+        $this->RegisterPropertyInteger('WledPresetOff', -1);
+        $this->RegisterPropertyInteger('WledPresetDark', -1);  // dieses Preset gilt als "Aus"
+        $this->RegisterPropertyInteger('WledTransitionTime', 5); // s
 
         $this->RegisterAttributeInteger('RegisteredTargetID', 0);
         $this->RegisterAttributeInteger('CountdownTimerID', 0); // Cleanup alter Versionen
         $this->RegisterAttributeInteger('RegisteredSunriseVarID', 0);
         $this->RegisterAttributeInteger('TimerCount', 0);
         $this->RegisterAttributeInteger('CountdownEndTime', 0);
+        $this->RegisterAttributeString('WledPresets', '{}');
+        $this->RegisterAttributeInteger('WledPresetsSource', 0);
+        $this->RegisterAttributeString('WledRegisteredVars', '[]');
+        $this->RegisterAttributeInteger('WledHoldUntil', 0);
 
         $this->RegisterVariableBoolean('State', 'Schalter', '~Switch', 0);
         IPS_SetIcon($this->GetIDForIdent('State'), 'Power');
@@ -56,6 +73,7 @@ class AutSw3 extends IPSModule {
         $this->RegisterTimer('CountdownTimer',     0, 'AutSw3_CountdownTick('     . $this->InstanceID . ');');
         $this->RegisterTimer('ScheduleTimer',      0, 'AutSw3_ScheduleTick('      . $this->InstanceID . ');');
         $this->RegisterTimer('ProfileUpdateTimer', 0, 'AutSw3_ProfileUpdateTick(' . $this->InstanceID . ');');
+        $this->RegisterTimer('WledSyncTimer',      0, 'AutSw3_WledSync('          . $this->InstanceID . ');');
     }
 
     public function ApplyChanges() {
@@ -69,6 +87,10 @@ class AutSw3 extends IPSModule {
         $this->WriteAttributeInteger('CountdownTimerID', 0);
 
         $this->ensureProfiles();
+
+        // WLED: Preset-Liste, Profile und Kachel-Variablen (vor den Zeitschaltern,
+        // weil deren Preset-Auswahl die Profile braucht)
+        $this->applyWled();
 
         $this->EnableAction('State');
         $this->EnableAction('CDActive');
@@ -97,7 +119,10 @@ class AutSw3 extends IPSModule {
         if ($oldTargetID != 0) {
             $this->UnregisterMessage($oldTargetID, VM_UPDATE);
         }
-        $statusID = $this->getStatusVarID();
+        // Alte WLED-Meldungen zuerst abmelden (eine davon kann neue Statusquelle sein)
+        $this->unregisterWledMessages();
+        // Im WLED-Modus laufen die Meldungen ueber registerWledMessages()
+        $statusID = $this->isWled() ? 0 : $this->getStatusVarID();
         if ($statusID != 0 && IPS_VariableExists($statusID)) {
             $this->RegisterMessage($statusID, VM_UPDATE);
             $this->WriteAttributeInteger('RegisteredTargetID', $statusID);
@@ -140,11 +165,74 @@ class AutSw3 extends IPSModule {
 
         // Nächsten Zeitschalter planen
         $this->scheduleNext();
+
+        $this->registerWledMessages();
+    }
+
+    public function Destroy() {
+        // Destroy() laeuft auch bei Neustart und Modul-Update - Profile nur beim
+        // echten Loeschen der Instanz entfernen.
+        if (!IPS_InstanceExists($this->InstanceID)) {
+            foreach ([$this->wledProfile('Preset'), $this->wledProfile('Timer')] as $profile) {
+                if (IPS_VariableProfileExists($profile)) {
+                    IPS_DeleteVariableProfile($profile);
+                }
+            }
+        }
+        parent::Destroy();
+    }
+
+    public function GetConfigurationForm() {
+        $form    = json_decode(file_get_contents(__DIR__ . '/form.json'), true);
+        $presets = $this->getWledPresets();
+        $fields  = [
+            'WledPresetOn'   => 'keines (Power direkt)',
+            'WledPresetOff'  => 'keines (Power direkt)',
+            'WledPresetDark' => 'keines',
+        ];
+        $fill = function (array &$items) use (&$fill, $presets, $fields) {
+            foreach ($items as &$item) {
+                if (isset($item['items'])) {
+                    $fill($item['items']);
+                }
+                $name = $item['name'] ?? '';
+                if (!isset($fields[$name])) {
+                    continue;
+                }
+                $options = [['value' => -1, 'caption' => $fields[$name]]];
+                foreach ($presets as $id => $caption) {
+                    $options[] = ['value' => $id, 'caption' => $id . ' - ' . $caption];
+                }
+                // Gespeicherten Wert behalten, auch wenn die Liste ihn (noch) nicht kennt
+                $current = $this->ReadPropertyInteger($name);
+                if ($current >= 0 && !isset($presets[$current])) {
+                    $options[] = ['value' => $current, 'caption' => $current . ' - (nicht in der Liste)'];
+                }
+                $item['options'] = $options;
+            }
+        };
+        $fill($form['elements']);
+        return json_encode($form);
     }
 
     public function MessageSink($TimeStamp, $SenderID, $Message, $Data) {
         if ($Message != VM_UPDATE) {
             return;
+        }
+        if ($this->isWled()) {
+            $powerID  = $this->getWledVarID('VariablePower');
+            $presetID = $this->getWledVarID('VariablePresetsID');
+            $briID    = $this->getWledVarID('VariableBrightness');
+            if (in_array($SenderID, [$powerID, $presetID, $briID])) {
+                if (!($Data[1] ?? true)) {
+                    return; // unveraendert
+                }
+                $this->mirrorWledValues();
+                if ($SenderID != $briID) {
+                    $this->scheduleWledSync();
+                }
+                return;
+            }
         }
         if ($SenderID == $this->getStatusVarID()) {
             $this->TargetChanged();
@@ -176,6 +264,10 @@ class AutSw3 extends IPSModule {
             } else {
                 $this->timerStop();
             }
+        } elseif ($ident === 'WLEDPreset') {
+            $this->selectWledPreset((int)$value);
+        } elseif ($ident === 'WLEDBrightness') {
+            $this->setWledBrightness((int)$value);
         } elseif ($ident === 'WatchTarget') {
             $this->SetValue('WatchTarget', (bool)$value);
         } elseif (in_array($ident, ['CDHours', 'CDMinutes', 'CDSeconds'])) {
@@ -242,7 +334,7 @@ class AutSw3 extends IPSModule {
             } else {
                 $this->SetTimerInterval('ScheduleTimer', 0);
             }
-        } elseif (preg_match('/^T(Active|State|Mode|Time|Offset)_(\d+)$/', $ident, $m)) {
+        } elseif (preg_match('/^T(Active|State|Preset|Mode|Time|Offset)_(\d+)$/', $ident, $m)) {
             $index = (int)$m[2];
             $varID = $this->getTimerVarID($ident, $index);
             if ($varID) {
@@ -251,6 +343,10 @@ class AutSw3 extends IPSModule {
                 } else {
                     SetValueInteger($varID, (int)$value);
                 }
+            }
+            if ($m[1] === 'State') {
+                $tPresetID = $this->getTimerVarID('TPreset_' . $index, $index);
+                if ($tPresetID) { IPS_SetHidden($tPresetID, !$this->isWled() || !(bool)$value); }
             }
             if ($m[1] === 'Mode') {
                 $tTimeID   = $this->getTimerVarID('TTime_'   . $index, $index);
@@ -262,15 +358,21 @@ class AutSw3 extends IPSModule {
             if (in_array($m[1], ['Active', 'Mode', 'Time', 'Offset'])) {
                 $this->sortTimerCategories();
             }
-            if ($m[1] !== 'State') {
+            if ($m[1] !== 'State' && $m[1] !== 'Preset') {
                 $this->scheduleNext();
             }
         }
     }
 
     public function SetSwitch(bool $state) {
+        $this->switchTarget($state, -1);
+    }
+
+    // $preset >= 0 (nur WLED): beim Einschalten dieses statt des Standard-Presets setzen
+    private function switchTarget(bool $state, int $preset): void {
         $tries = max(1, $this->ReadPropertyInteger('VerifyRetries'));
-        $delay = $this->ReadPropertyInteger('VerifyDelay');
+        // WLED: keine Verifikation, Playlists erreichen den Endzustand erst spaeter
+        $delay = $this->isWled() ? 0 : $this->ReadPropertyInteger('VerifyDelay');
         // Acquire-Timeout muss die maximale Haltedauer der Verifikationsschleife abdecken,
         // sonst laeuft ein paralleler Aufruf ins Leere und wird kommentarlos verworfen.
         $acquireTimeout = 1000 + ($delay > 0 ? $tries * $delay : 0);
@@ -284,7 +386,7 @@ class AutSw3 extends IPSModule {
 
             $status = null;
             for ($i = 1; $i <= $tries; $i++) {
-                $this->writeTarget($state);
+                $this->writeTarget($state, $preset);
                 if ($delay <= 0) {
                     break; // keine Verifikation gewünscht
                 }
@@ -327,8 +429,12 @@ class AutSw3 extends IPSModule {
 
     // Schreibt auf das Schaltziel: Variable (per RequestAction, mit Wertabbildung)
     // oder Skript (synchron, damit eine anschliessende Statusprüfung nicht zu früh liest).
-    private function writeTarget(bool $state): void {
-        if ($this->ReadPropertyInteger('TargetMode') === 1) {
+    private function writeTarget(bool $state, int $preset = -1): void {
+        if ($this->isWled()) {
+            $this->writeWled($state, $preset);
+            return;
+        }
+        if ($this->ReadPropertyInteger('TargetMode') === self::MODE_SCRIPT) {
             $scriptID = $this->ReadPropertyInteger('TargetScriptID');
             if ($scriptID && IPS_ScriptExists($scriptID)) {
                 try {
@@ -374,6 +480,9 @@ class AutSw3 extends IPSModule {
     // Aufrufer müssen "unbekannt" von "aus" unterscheiden (sonst falsche Wiederholungen
     // bzw. falsche TargetChanged-Auslösung bei z. B. noch leeren MQTT-Statuswerten).
     private function readStatus(): ?bool {
+        if ($this->isWled()) {
+            return $this->readWledStatus();
+        }
         $statusID = $this->getStatusVarID();
         if (!$statusID || !IPS_VariableExists($statusID)) {
             return null;
@@ -394,6 +503,9 @@ class AutSw3 extends IPSModule {
     }
 
     private function getStatusVarID(): int {
+        if ($this->isWled()) {
+            return $this->getWledVarID('VariablePower');
+        }
         return $this->ReadPropertyInteger('StatusID') ?: $this->ReadPropertyInteger('TargetID');
     }
 
@@ -505,6 +617,9 @@ class AutSw3 extends IPSModule {
     }
 
     public function ProfileUpdateTick() {
+        if ($this->isWled()) {
+            $this->RefreshPresets();
+        }
         $this->updateTimeModeProfile();
         $this->updateAllTimerCategoryNames();
         $this->scheduleProfileUpdate();
@@ -553,8 +668,10 @@ class AutSw3 extends IPSModule {
 
     private function fireTimer(int $index) {
         $state = $this->getTimerBool('TState', $index);
-        $this->SendDebug('Timer', 'Timer ' . $index . ' feuert → ' . ($state ? 'EIN' : 'AUS'), 0);
-        $this->SetSwitch($state);
+        $preset = ($state && $this->isWled()) ? $this->getTimerPreset($index) : -1;
+        $this->SendDebug('Timer', 'Timer ' . $index . ' feuert → ' . ($state ? 'EIN' : 'AUS')
+            . ($preset >= 0 ? ' (Preset ' . $preset . ')' : ''), 0);
+        $this->switchTarget($state, $preset);
     }
 
     private function getTimerScheduledTime(int $index): ?int {
@@ -711,10 +828,25 @@ class AutSw3 extends IPSModule {
         $s = '_' . $index;
         $this->ensureTimerVar($catID, 'TActive' . $s, 0, 'Aktiv',          '~Switch',              0, $scriptID);
         $this->ensureTimerVar($catID, 'TState'  . $s, 0, 'Schaltziel',     '~Switch',              1, $scriptID);
-        $this->ensureTimerVar($catID, 'TMode'   . $s, 1, 'Zeitmodus',      'AutSw3.TimeMode',      2, $scriptID);
-        $this->ensureTimerVar($catID, 'TTime'   . $s, 1, 'Uhrzeit',        '~UnixTimestampTime',   3, $scriptID);
-        $this->ensureTimerVar($catID, 'TOffset' . $s, 1, 'Versatz (min)',  'AutSw3.Offset',        4, $scriptID);
-        $this->ensureTimerVar($catID, 'TDelete' . $s, 0, 'Timer löschen',  '~Switch',              5, $scriptID);
+        // Im WLED-Modus rutschen die folgenden Variablen eine Position nach unten
+        $p = $this->isWled() ? 1 : 0;
+        $this->ensureTimerVar($catID, 'TMode'   . $s, 1, 'Zeitmodus',      'AutSw3.TimeMode',      2 + $p, $scriptID);
+        $this->ensureTimerVar($catID, 'TTime'   . $s, 1, 'Uhrzeit',        '~UnixTimestampTime',   3 + $p, $scriptID);
+        $this->ensureTimerVar($catID, 'TOffset' . $s, 1, 'Versatz (min)',  'AutSw3.Offset',        4 + $p, $scriptID);
+        $this->ensureTimerVar($catID, 'TDelete' . $s, 0, 'Timer löschen',  '~Switch',              5 + $p, $scriptID);
+
+        $tPresetID = (int)@IPS_GetObjectIDByIdent('TPreset' . $s, $catID);
+        if ($this->isWled()) {
+            $isNew = !$tPresetID;
+            $this->ensureTimerVar($catID, 'TPreset' . $s, 1, 'Preset', $this->wledProfile('Timer'), 2, $scriptID);
+            $tPresetID = (int)@IPS_GetObjectIDByIdent('TPreset' . $s, $catID);
+            if ($isNew) {
+                SetValueInteger($tPresetID, -1); // Standard
+            }
+            IPS_SetHidden($tPresetID, !$this->getTimerBool('TState', $index));
+        } elseif ($tPresetID) {
+            IPS_SetHidden($tPresetID, true);
+        }
 
         // TTime nur bei Manuell-Modus sichtbar, TOffset nur bei Solar-Modi
         $mode     = $this->getTimerInt('TMode', $index);
@@ -833,6 +965,309 @@ class AutSw3 extends IPSModule {
         IPS_SetHidden($this->GetIDForIdent('Countdown'), true);
     }
 
+    // ===== WLED =====
+
+    // Liest die Preset-Liste (inkl. Playlists) neu vom Geraet und aktualisiert die Auswahl.
+    public function RefreshPresets() {
+        if (!$this->isWled()) {
+            return;
+        }
+        $this->loadWledPresets();
+        $this->updateWledProfiles();
+    }
+
+    // Uebernimmt den Geraetezustand, sobald ein laufender Uebergang abgeschlossen ist.
+    public function WledSync() {
+        $this->SetTimerInterval('WledSyncTimer', 0);
+        if (!$this->isWled()) {
+            return;
+        }
+        $wait = $this->ReadAttributeInteger('WledHoldUntil') - time();
+        if ($wait > 0) {
+            $this->SetTimerInterval('WledSyncTimer', $wait * 1000);
+            return;
+        }
+        $this->mirrorWledValues();
+        $this->TargetChanged();
+    }
+
+    private function isWled(): bool {
+        return $this->ReadPropertyInteger('TargetMode') === self::MODE_WLED;
+    }
+
+    private function getWledVarID(string $ident): int {
+        $instanceID = $this->ReadPropertyInteger('WledInstanceID');
+        if ($instanceID == 0 || !IPS_InstanceExists($instanceID)) {
+            return 0;
+        }
+        return (int)@IPS_GetObjectIDByIdent($ident, $instanceID);
+    }
+
+    // Direkt an die WLED-Instanz, damit eigene Aktionsskripte auf deren Variablen
+    // (z. B. "Ein/Aus per Preset") nicht dazwischenfunken.
+    private function sendWled(string $ident, $value): void {
+        if (!$this->getWledVarID($ident)) {
+            $this->SendDebug('WLED', 'Variable "' . $ident . '" fehlt an der WLED-Instanz', 0);
+            return;
+        }
+        try {
+            IPS_RequestAction($this->ReadPropertyInteger('WledInstanceID'), $ident, $value);
+        } catch (Exception $e) {
+            $this->SendDebug('WLED', 'Fehler bei ' . $ident . ': ' . $e->getMessage(), 0);
+        }
+    }
+
+    private function writeWled(bool $state, int $preset): void {
+        // Standard-Ein bei bereits leuchtender Lampe: nichts tun, sonst startet die
+        // Einschalt-Playlist erneut (und beginnt wieder dunkel). State ist noch der alte
+        // Wert, dadurch wirkt "Ein" auch waehrend eines laufenden Ausschaltvorgangs.
+        if ($state && $preset < 0 && $this->GetValue('State') && $this->readWledStatus() === true) {
+            return;
+        }
+        // Solange der Uebergang laeuft, Rueckmeldungen nicht werten
+        $this->WriteAttributeInteger('WledHoldUntil',
+            time() + max(0, $this->ReadPropertyInteger('WledTransitionTime')));
+        $hasPresets = $this->getWledVarID('VariablePresetsID') != 0;
+        if ($state) {
+            if ($preset < 0) {
+                $preset = $this->ReadPropertyInteger('WledPresetOn');
+            }
+            if ($preset >= 0 && $hasPresets) {
+                $this->sendWled('VariablePresetsID', $preset);
+            }
+            $this->sendWled('VariablePower', true);
+        } else {
+            $off      = $this->ReadPropertyInteger('WledPresetOff');
+            $dark     = $this->ReadPropertyInteger('WledPresetDark');
+            $presetID = $this->getWledVarID('VariablePresetsID');
+            $isDark   = $dark >= 0 && $presetID && GetValue($presetID) == $dark;
+            $powerID  = $this->getWledVarID('VariablePower');
+            $isOff    = $powerID && !GetValue($powerID); // Aus-Playlist wuerde sonst einschalten
+            if ($off >= 0 && $hasPresets && !$isDark && !$isOff) {
+                $this->sendWled('VariablePresetsID', $off);
+            } else {
+                $this->sendWled('VariablePower', false);
+            }
+        }
+        $this->scheduleWledSync();
+    }
+
+    private function scheduleWledSync(): void {
+        $hold = ($this->ReadAttributeInteger('WledHoldUntil') - time()) * 1000;
+        $this->SetTimerInterval('WledSyncTimer', max(self::WLED_DEBOUNCE_MS, $hold));
+    }
+
+    private function readWledStatus(): ?bool {
+        $powerID = $this->getWledVarID('VariablePower');
+        if (!$powerID) {
+            return null;
+        }
+        if (!GetValue($powerID)) {
+            return false;
+        }
+        $dark     = $this->ReadPropertyInteger('WledPresetDark');
+        $presetID = $this->getWledVarID('VariablePresetsID');
+        return !($dark >= 0 && $presetID && GetValue($presetID) == $dark);
+    }
+
+    private function selectWledPreset(int $preset): void {
+        if (!$this->isWled() || $preset < 0) {
+            return;
+        }
+        if ($preset === $this->ReadPropertyInteger('WledPresetOff')
+            || $preset === $this->ReadPropertyInteger('WledPresetDark')) {
+            $this->SetSwitch(false);
+        } else {
+            $this->switchTarget(true, $preset);
+        }
+        $this->SetValue('WLEDPreset', $preset);
+    }
+
+    private function setWledBrightness(int $percent): void {
+        if (!$this->isWled()) {
+            return;
+        }
+        $percent = max(0, min(100, $percent));
+        $this->sendWled('VariableBrightness', (int)round($percent * 255 / 100));
+        $this->SetValue('WLEDBrightness', $percent);
+    }
+
+    private function mirrorWledValues(): void {
+        $presetID = $this->getWledVarID('VariablePresetsID');
+        $ownID    = @$this->GetIDForIdent('WLEDPreset');
+        if ($presetID && $ownID) {
+            $this->SetValue('WLEDPreset', (int)GetValue($presetID));
+        }
+        $briID = $this->getWledVarID('VariableBrightness');
+        $ownID = @$this->GetIDForIdent('WLEDBrightness');
+        if ($briID && $ownID) {
+            $this->SetValue('WLEDBrightness', (int)round(GetValue($briID) * 100 / 255));
+        }
+    }
+
+    private function applyWled(): void {
+        $wled      = $this->isWled();
+        $hasPreset = $wled && $this->getWledVarID('VariablePresetsID') != 0;
+        $hasBri    = $wled && $this->getWledVarID('VariableBrightness') != 0;
+
+        if ($wled) {
+            if (!IPS_VariableProfileExists('AutSw3.Brightness')) {
+                IPS_CreateVariableProfile('AutSw3.Brightness', 1);
+                IPS_SetVariableProfileValues('AutSw3.Brightness', 0, 100, 1);
+                IPS_SetVariableProfileText('AutSw3.Brightness', '', ' %');
+            }
+            $source = $this->ReadPropertyInteger('WledInstanceID');
+            if ($source != $this->ReadAttributeInteger('WledPresetsSource')) {
+                // andere Lampe gewaehlt: alte Liste verwerfen
+                $this->WriteAttributeString('WledPresets', '{}');
+                $this->WriteAttributeInteger('WledPresetsSource', $source);
+            }
+            if (IPS_GetKernelRunlevel() === KR_READY) {
+                $this->loadWledPresets();
+            }
+            $this->updateWledProfiles();
+        }
+
+        $this->MaintainVariable('WLEDPreset', 'Preset', 1, $wled ? $this->wledProfile('Preset') : '', -2, $hasPreset);
+        $this->MaintainVariable('WLEDBrightness', 'Helligkeit', 1, $wled ? 'AutSw3.Brightness' : '', -1, $hasBri);
+        if ($hasPreset) {
+            $this->EnableAction('WLEDPreset');
+        }
+        if ($hasBri) {
+            $this->EnableAction('WLEDBrightness');
+        }
+        // Schalter muss im WLED-Modus ueber Preset und Helligkeit stehen
+        // (andere Modi: eine selbst gewaehlte Position nicht ueberschreiben)
+        $stateID = $this->GetIDForIdent('State');
+        if ($wled) {
+            IPS_SetPosition($stateID, -3);
+        } elseif (IPS_GetObject($stateID)['ObjectPosition'] === -3) {
+            IPS_SetPosition($stateID, 0);
+        }
+        if ($wled) {
+            $this->mirrorWledValues();
+        }
+    }
+
+    private function unregisterWledMessages(): void {
+        $old = json_decode($this->ReadAttributeString('WledRegisteredVars'), true);
+        foreach (is_array($old) ? $old : [] as $id) {
+            $this->UnregisterMessage($id, VM_UPDATE);
+        }
+        $this->WriteAttributeString('WledRegisteredVars', '[]');
+    }
+
+    private function registerWledMessages(): void {
+        $new = [];
+        if ($this->isWled()) {
+            foreach (['VariablePower', 'VariablePresetsID', 'VariableBrightness'] as $ident) {
+                $id = $this->getWledVarID($ident);
+                if ($id) {
+                    $this->RegisterMessage($id, VM_UPDATE);
+                    $new[] = $id;
+                }
+            }
+            $this->WledSync();
+        }
+        $this->WriteAttributeString('WledRegisteredVars', json_encode($new));
+    }
+
+    // IP der Lampe ueber die Verbindungskette (Master -> Splitter -> WebSocket-Client)
+    private function getWledHost(): string {
+        $id = $this->ReadPropertyInteger('WledInstanceID');
+        for ($i = 0; $i < 5 && $id > 0 && IPS_InstanceExists($id); $i++) {
+            $config = json_decode(IPS_GetConfiguration($id), true);
+            if (!empty($config['URL'])) {
+                $port = parse_url($config['URL'], PHP_URL_PORT);
+                return parse_url($config['URL'], PHP_URL_HOST) . ($port ? ':' . $port : '');
+            }
+            if (!empty($config['Host'])) {
+                return (string)$config['Host'];
+            }
+            $id = IPS_GetInstance($id)['ConnectionID'];
+        }
+        return '';
+    }
+
+    // Ist die Lampe nicht erreichbar, bleibt die zuletzt gelesene Liste erhalten.
+    private function loadWledPresets(): void {
+        $host = $this->getWledHost();
+        if ($host === '') {
+            return;
+        }
+        $json = @file_get_contents('http://' . $host . '/presets.json', false,
+            stream_context_create(['http' => ['timeout' => 2]]));
+        $data = $json === false ? null : json_decode($json, true);
+        if (!is_array($data)) {
+            $this->SendDebug('WLED', 'presets.json von ' . $host . ' nicht lesbar', 0);
+            return;
+        }
+        $presets = [];
+        foreach ($data as $id => $preset) {
+            if (is_numeric($id) && (int)$id > 0 && !empty($preset['n'])) {
+                $presets[(int)$id] = (string)$preset['n'];
+            }
+        }
+        if (!empty($presets)) {
+            ksort($presets);
+            $this->WriteAttributeString('WledPresets', json_encode($presets));
+        }
+    }
+
+    // [Preset-ID => Name]. Ersatz ohne eigene Liste: Profil der WLED-Preset-Variable.
+    private function getWledPresets(): array {
+        if ($this->ReadAttributeInteger('WledPresetsSource') == $this->ReadPropertyInteger('WledInstanceID')) {
+            $presets = json_decode($this->ReadAttributeString('WledPresets'), true);
+            if (is_array($presets) && !empty($presets)) {
+                return $presets;
+            }
+        }
+        $presets = [];
+        $varID   = $this->getWledVarID('VariablePresetsID');
+        if ($varID) {
+            $profile = IPS_GetVariable($varID)['VariableCustomProfile'];
+            if ($profile !== '' && IPS_VariableProfileExists($profile)) {
+                foreach (IPS_GetVariableProfile($profile)['Associations'] as $a) {
+                    if ($a['Value'] > 0) {
+                        $presets[(int)$a['Value']] = $a['Name'];
+                    }
+                }
+            }
+        }
+        return $presets;
+    }
+
+    private function wledProfile(string $kind): string {
+        return 'AutSw3.WLED' . $kind . '.' . $this->InstanceID;
+    }
+
+    private function updateWledProfiles(): void {
+        $presets = $this->getWledPresets();
+        // IPS erlaubt maximal 128 Assoziationen je Profil
+        $presets = array_slice($presets, 0, 127, true);
+        foreach (['Preset' => '-', 'Timer' => 'Standard'] as $kind => $none) {
+            $name = $this->wledProfile($kind);
+            if (!IPS_VariableProfileExists($name)) {
+                IPS_CreateVariableProfile($name, 1);
+            }
+            $wanted = [-1 => $none] + $presets;
+            foreach (IPS_GetVariableProfile($name)['Associations'] as $a) {
+                if (!isset($wanted[(int)$a['Value']])) {
+                    // leerer Name und leeres Icon entfernen die Assoziation
+                    IPS_SetVariableProfileAssociation($name, $a['Value'], '', '', -1);
+                }
+            }
+            foreach ($wanted as $value => $caption) {
+                IPS_SetVariableProfileAssociation($name, $value, $caption, '', -1);
+            }
+        }
+    }
+
+    private function getTimerPreset(int $index): int {
+        $varID = $this->getTimerVarID('TPreset_' . $index, $index);
+        return $varID ? GetValueInteger($varID) : -1;
+    }
+
     // ===== HILFSMETHODEN =====
 
     private function migrateCDVarsToCategory() {
@@ -910,7 +1345,12 @@ class AutSw3 extends IPSModule {
             $state  = $this->getTimerBool('TState', $index);
             $mode   = $this->getTimerInt('TMode', $index);
             $prefix = ($mode === 0) ? 'M' : 'S';
-            $name  .= ' (' . $prefix . ' ' . date('H:i', $scheduledTime) . ' / ' . ($state ? 'An' : 'Aus') . ')';
+            $action = $state ? 'An' : 'Aus';
+            $preset = ($state && $this->isWled()) ? $this->getTimerPreset($index) : -1;
+            if ($preset >= 0) {
+                $action = $this->getWledPresets()[$preset] ?? ('Preset ' . $preset);
+            }
+            $name  .= ' (' . $prefix . ' ' . date('H:i', $scheduledTime) . ' / ' . $action . ')';
         }
         IPS_SetName($catID, $name);
     }
@@ -993,6 +1433,7 @@ class AutSw3 extends IPSModule {
             'TMode'   => $this->getTimerInt('TMode',    $index),
             'TTime'   => $this->getTimerInt('TTime',    $index),
             'TOffset' => $this->getTimerInt('TOffset',  $index),
+            'TPreset' => $this->getTimerPreset($index),
         ];
     }
 
@@ -1007,6 +1448,12 @@ class AutSw3 extends IPSModule {
         if ($varID) { SetValueInteger($varID, $config['TTime']); }
         $varID = $this->getTimerVarID('TOffset_' . $index, $index);
         if ($varID) { SetValueInteger($varID, $config['TOffset']); }
+        $varID = $this->getTimerVarID('TPreset_' . $index, $index);
+        if ($varID) {
+            SetValueInteger($varID, $config['TPreset']);
+            IPS_SetHidden($varID, !$this->isWled() || !$config['TState']);
+        }
+        $this->updateTimerCategoryName($index);
     }
 
     private function migrateTimerCatsToTimersCat(int $timersCatID) {

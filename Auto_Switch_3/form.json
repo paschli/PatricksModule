@@ -10,7 +10,8 @@
       "caption": "Schaltziel-Art",
       "options": [
         {"value": 0, "caption": "Variable"},
-        {"value": 1, "caption": "Skript"}
+        {"value": 1, "caption": "Skript"},
+        {"value": 2, "caption": "WLED"}
       ]
     },
     {
@@ -22,6 +23,37 @@
       "name": "TargetScriptID",
       "type": "SelectScript",
       "caption": "Schalt-Skript (bei Schaltziel-Art \"Skript\", erhält $_IPS['VALUE'] als bool)"
+    },
+    {
+      "type": "ExpansionPanel",
+      "caption": "WLED (bei Schaltziel-Art \"WLED\")",
+      "items": [
+        {
+          "type": "Label",
+          "caption": "WLED-Master-Instanz wählen und übernehmen. Danach stehen die Presets der Lampe zur Auswahl (ggf. Konfiguration neu öffnen)."
+        },
+        {
+          "name": "WledInstanceID",
+          "type": "SelectInstance",
+          "caption": "WLED-Instanz"
+        },
+        {"name": "WledPresetOn", "type": "Select", "caption": "Preset für EIN", "options": []},
+        {"name": "WledPresetOff", "type": "Select", "caption": "Preset für AUS", "options": []},
+        {"name": "WledPresetDark", "type": "Select", "caption": "Dunkel-Preset (gilt als AUS)", "options": []},
+        {
+          "name": "WledTransitionTime",
+          "type": "NumberSpinner",
+          "caption": "Übergangszeit nach dem Schalten",
+          "suffix": "s",
+          "minimum": 0,
+          "maximum": 60
+        },
+        {
+          "type": "Button",
+          "caption": "Presets neu einlesen",
+          "onClick": "AutSw3_RefreshPresets($id);"
+        }
+      ]
     },
     {
       "name": "CountdownEnabled",
