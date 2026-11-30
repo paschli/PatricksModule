@@ -142,6 +142,12 @@ class AutSw3 extends IPSModule {
         if (!$showCD) {
             $this->timerStop();
         }
+        // Create() registriert den Timer nach Neustart/Modul-Update wieder mit 0:
+        // laufenden Countdown fortsetzen. Ist die Zeit inzwischen abgelaufen,
+        // schaltet der naechste Tick aus.
+        if ($this->ReadAttributeInteger('CountdownEndTime') > 0) {
+            $this->SetTimerInterval('CountdownTimer', 1000);
+        }
         // Restzeit nur ausblenden, wenn tatsaechlich kein Countdown laeuft.
         // Sonst verschwindet die Anzeige bei jedem ApplyChanges dauerhaft,
         // weil sie nur in timerStart() wieder eingeblendet wird.
@@ -574,6 +580,10 @@ class AutSw3 extends IPSModule {
     }
 
     public function CountdownTick() {
+        // Beim Systemstart erst schalten, wenn der Kernel bereit ist
+        if (IPS_GetKernelRunlevel() !== KR_READY) {
+            return;
+        }
         $endTime = $this->ReadAttributeInteger('CountdownEndTime');
         if ($endTime == 0) {
             $this->timerStop();
