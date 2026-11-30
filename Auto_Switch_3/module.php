@@ -1431,7 +1431,7 @@ class AutSw3 extends IPSModule {
         }
 
         // String-Eingabe: Name → Erstellen
-        $this->ensureTimerVar($catID, 'AddTimer', 3, 'Timer hinzufügen', '~String', 0, $scriptID);
+        $this->ensureTimerVar($catID, 'AddTimer', 3, 'Timer hinzufügen', '', 0, $scriptID);
 
         return $catID;
     }
